@@ -1,18 +1,20 @@
 # lab-learning
 
-An interactive robot learning workbench. Train small policies on a cart-pole, perturb the cart, and inspect what changes. [Open the workbench](https://rubendsa.github.io/lab-learning/).
+An interactive walkthrough for robot learning on the Isaac Lab cart-pole. [Open the workbench](https://rubendsa.me/lab-learning/).
 
-## Experiments
-
-| Experiment | What runs |
+| Lesson | What you can inspect |
 | --- | --- |
-| [PPO](https://rubendsa.github.io/lab-learning/#ppo) | A warm-started linear actor and critic learn from rewards with generalized advantage estimation and the PPO clipped objective. The actor has fixed Gaussian exploration. |
-| [DAgger](https://rubendsa.github.io/lab-learning/#dagger) | An analytic expert labels states visited by a mixture of learner and expert actions. Expert control decays as the learner refits on a growing dataset, capped at 4,096 examples. |
-| [Behavior Cloning](https://rubendsa.github.io/lab-learning/#bc) | The same learner fits 240 expert-labeled observations once and then rolls out the frozen policy. |
+| [PPO](https://rubendsa.me/lab-learning/#ppo) | Fill a 120-transition experience buffer. Select a transition to see its observation, action, reward, and next state. Estimate advantages, then apply a clipped PPO update and inspect the new-to-old action likelihood ratios on the same batch. |
+| [DAgger](https://rubendsa.me/lab-learning/#dagger) | Roll out a learner and see who drove each step. Inspect the expert’s target at the same state, then compare the fit on the combined dataset before and after training. |
+| [Behavior Cloning](https://rubendsa.me/lab-learning/#bc) | Inspect fixed expert demonstrations, fit the learner, and compare predictions against targets before handing the cart to the frozen policy. |
 
-**Learning** mode trains in the browser on a compact TypeScript cart-pole model. Follow the policy updates, pole angle, and completed episode returns. Run at up to 8× speed, step one tick, apply a push, or reset the seeded run. The examples use simplified policies and warm starts so the dynamics and updates are visible immediately.
+Start with **Collect one step** in PPO to see exactly what gets written to the buffer. **Collect rollout** pauses at the batch boundary. **Free run** executes the learning loop continuously. Use **Push cart** to change the states the policy encounters.
 
-**Newton WASM** mode runs the official Isaac Lab `Isaac-Cartpole-Direct` Newton/MJWarp bundle. Its exported pretrained RSL-RL policy predicts an action at 60 Hz, and Newton integrates at 120 Hz. The policy stays fixed in this mode. Both physics modes share the workbench renderer and controls. See [bundle provenance and licenses](public/newton/README.md).
+## Physics and training
+
+**Learn** runs each lesson against the official Isaac Lab `Isaac-Cartpole-Direct` Newton/MJWarp WebAssembly physics at 120 Hz with 60 Hz control. The lesson trainer uses small linear policies, a warm controller calibrated to Newton’s dynamics, 30 N normalized action scaling, and a simplified learning reward and episode limits. These choices keep each individual update inspectable in the browser. PPO uses fixed Gaussian exploration, generalized advantage estimation, and four optimization passes per batch. DAgger decays expert control and keeps up to 4,096 labeled examples. Behavior Cloning fits the same 240 expert examples once.
+
+**Pretrained** runs the exported Isaac Lab RSL-RL controller with the original demo’s action scale and physics. See [bundle provenance and licenses](public/newton/README.md).
 
 ## Run locally
 
@@ -23,4 +25,4 @@ npm ci
 npm run dev
 ```
 
-`npm run build` type-checks and builds the static site into `dist/`. `npm run preview` serves the production build locally. GitHub Pages deploys `main` through the repository’s Actions workflow.
+`npm run build` type-checks and builds into `dist/`. `npm run preview` serves that build. GitHub Pages deploys `main` through GitHub Actions.

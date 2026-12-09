@@ -1,3 +1,5 @@
+import type { CartPolePhysics, CartPoleState } from './learning-engine';
+
 export interface CartpoleObservation {
   x: number;
   velocity: number;
@@ -39,8 +41,11 @@ type NewtonFactory = (options: { wasmBinary: Uint8Array }) => Promise<CompiledNe
 export interface NewtonCartpole {
   timestep: number;
   policyDecimation: number;
+  actionScale: number;
   perturbationLimit: number;
   maxCartPosition: number;
+  trainingTimeStep: number;
+  training: CartPolePhysics;
   observe(): CartpoleObservation;
   reset(angle?: number): CartpoleObservation;
   step(forceNewtons: number): CartpoleObservation;
@@ -86,8 +91,8 @@ export async function loadCartpole(): Promise<NewtonCartpole> {
 
   const simulation = await runtime.default({ wasmBinary });
   const init = simulation.cwrap('newton_init', 'number', []);
-  const reset = simulation.cwrap('newton_reset', 'number', []);
-  const step = simulation.cwrap('newton_step', 'number', []);
+  const resetNative = simulation.cwrap('newton_reset', 'number', []);
+  const stepNative = simulation.cwrap('newton_step', 'number', []);
   const dispose = simulation.cwrap('newton_dispose', null, []);
   const pointer = simulation.cwrap('newton_get_param_ptr', 'number', ['string']);
   const size = simulation.cwrap('newton_get_param_size', 'number', ['string']);
@@ -114,6 +119,58 @@ export async function loadCartpole(): Promise<NewtonCartpole> {
     return { x: jointPosition[0], velocity: jointVelocity[0], angle: jointPosition[1], angularVelocity: jointVelocity[1] };
   }
 
+  function resetState(): void {
+    if (disposed) throw new Error('The Newton simulation has been disposed.');
+    if (!resetNative()) throw new Error('Could not reset the Newton simulation.');
+  }
+
+  function advance(forceNewtons: number, steps: number): CartpoleObservation {
+    if (!Number.isFinite(forceNewtons)) throw new Error('The Cartpole force must be finite.');
+    binding('force')[0] = forceNewtons;
+    for (let index = 0; index < steps; index++) {
+      if (!stepNative()) throw new Error('Could not step the Newton simulation.');
+    }
+    return observe();
+  }
+
+  function trainingState(state: CartpoleObservation): CartPoleState {
+    // Positive pole rotation about the Newton +X axis tilts toward negative cart displacement.
+    return { position: state.x, velocity: state.velocity, angle: -state.angle, angularVelocity: -state.angularVelocity };
+  }
+
+  const training: CartPolePhysics = {
+    controller: {
+      // The warm controller comes from a discrete LQR fit to this bundle's 60 Hz dynamics.
+      forceScale: 30,
+      expertWeights: [0.235, 1.423, 1.254, 2.086, 0],
+      initialWeights: [0.21, 1.32, 1.15, 1.88, 0],
+    },
+    reset({ position, velocity, angle, angularVelocity }) {
+      if (![position, velocity, angle, angularVelocity].every(Number.isFinite)) {
+        throw new Error('The Cartpole starting state must be finite.');
+      }
+      resetState();
+      binding('joint_q').set([position, -angle]);
+      binding('joint_qd').set([velocity, -angularVelocity]);
+      return trainingState(observe());
+    },
+    step(forceNewtons, seconds) {
+      const nativeSteps = seconds / manifest.timestep;
+      const steps = Math.round(nativeSteps);
+      if (!Number.isSafeInteger(steps) || steps <= 0 || Math.abs(steps - nativeSteps) > 1e-8) {
+        throw new Error('Newton control steps must span a whole number of native physics steps.');
+      }
+      return trainingState(advance(forceNewtons, steps));
+    },
+    impulse(magnitude) {
+      if (!Number.isFinite(magnitude)) throw new Error('The Cartpole impulse must be finite.');
+      const velocity = binding('joint_qd');
+      velocity[0] += 0.78 * magnitude;
+      velocity[1] += 0.74 * magnitude;
+      return trainingState(observe());
+    },
+  };
+
   function policyForce(): number {
     const { x, angle, velocity, angularVelocity } = observe();
     let input = new Float32Array([x, angle, velocity, angularVelocity]);
@@ -139,22 +196,21 @@ export async function loadCartpole(): Promise<NewtonCartpole> {
   return {
     timestep: manifest.timestep,
     policyDecimation: decimation,
+    actionScale,
     perturbationLimit,
     maxCartPosition,
+    trainingTimeStep: manifest.timestep * decimation,
+    training,
     observe,
     policyForce,
     reset(angle) {
       if (angle !== undefined && !Number.isFinite(angle)) throw new Error('The Cartpole angle must be finite.');
-      if (disposed) throw new Error('The Newton simulation has been disposed.');
-      if (!reset()) throw new Error('Could not reset the Newton simulation.');
+      resetState();
       if (angle !== undefined) binding('joint_q')[1] = angle;
       return observe();
     },
     step(forceNewtons) {
-      if (!Number.isFinite(forceNewtons)) throw new Error('The Cartpole force must be finite.');
-      binding('force')[0] = forceNewtons;
-      if (!step()) throw new Error('Could not step the Newton simulation.');
-      return observe();
+      return advance(forceNewtons, 1);
     },
     dispose() {
       if (!disposed) dispose();

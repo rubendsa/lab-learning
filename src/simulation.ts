@@ -1,3 +1,14 @@
+import {
+  clamp, dot, estimatePpoBatch, EXPLORATION_STD, logProbability, optimizePpoBatch,
+  type CartPolePhysics, type CartPoleState, type ImitationFitTrace, type ImitationSample,
+  type LearningTrace, type PpoBatchTrace, type Transition,
+} from './learning-engine'
+
+export type {
+  CartPolePhysics, CartPoleState, ImitationFitTrace, ImitationSample, LearningTrace,
+  PpoBatchSample, PpoBatchStats, PpoBatchTrace, PpoPhase, PpoRolloutSample,
+} from './learning-engine'
+
 export type AlgorithmId = 'ppo' | 'dagger' | 'bc'
 
 export const STEP_SECONDS = 1 / 60
@@ -12,21 +23,10 @@ const POLE_MASS = 0.1
 const HALF_POLE_LENGTH = 0.5
 const PPO_BATCH_SIZE = 120
 const DAGGER_BATCH_SIZE = 90
-const EXPLORATION_STD = 0.085
-const PPO_CLIP = 0.2
-const DISCOUNT = 0.99
-const GAE_LAMBDA = 0.95
-const REWARD_SCALE = 0.02
 const MAX_DATASET_SIZE = 4096
+const RECENT_DEMONSTRATIONS = 24
 const EXPERT_WEIGHTS = [0.24, 0.44, 1.47, 2.1, 0]
 const INITIAL_WEIGHTS = [0.12, 0.24, 1.05, 1.54, 0]
-
-interface CartPoleState {
-  position: number
-  velocity: number
-  angle: number
-  angularVelocity: number
-}
 
 export interface SimulationSnapshot extends CartPoleState {
   algorithm: AlgorithmId
@@ -56,24 +56,8 @@ export interface ReturnPoint {
   reward: number
 }
 
-interface Demonstration {
+interface Demonstration extends ImitationSample {
   features: number[]
-  action: number
-}
-
-interface Transition {
-  features: number[]
-  latentAction: number
-  logProbability: number
-  value: number
-  nextValue: number
-  reward: number
-  done: boolean
-  terminal: boolean
-}
-
-function clamp(value: number, minimum: number, maximum: number) {
-  return Math.min(Math.max(value, minimum), maximum)
 }
 
 function observation(state: CartPoleState) {
@@ -84,10 +68,6 @@ function observation(state: CartPoleState) {
     state.angularVelocity / 3,
     1,
   ]
-}
-
-function dot(features: number[], weights: number[]) {
-  return features.reduce((value, feature, index) => value + feature * weights[index], 0)
 }
 
 function integrate(state: CartPoleState, force: number): CartPoleState {
@@ -112,17 +92,6 @@ function integrate(state: CartPoleState, force: number): CartPoleState {
   }
 }
 
-function logProbability(action: number, mean: number) {
-  const normalized = (action - mean) / EXPLORATION_STD
-  return -0.5 * normalized ** 2 - Math.log(EXPLORATION_STD * Math.sqrt(2 * Math.PI))
-}
-
-function probabilityRatio(transition: Transition, mean: number) {
-  // The same tanh transform applies to both policies, so its Jacobian cancels in the ratio.
-  const logRatio = logProbability(transition.latentAction, mean) - transition.logProbability
-  return Math.exp(clamp(logRatio, -20, 20))
-}
-
 export class CartPoleSimulation {
   private algorithm: AlgorithmId = 'ppo'
   private state: CartPoleState = { position: 0, velocity: 0, angle: 0, angularVelocity: 0 }
@@ -145,12 +114,21 @@ export class CartPoleSimulation {
   private randomState = 21541
   private actorWeights = [...EXPERT_WEIGHTS]
   private criticWeights = [0, 0, 0, 0, 1]
+  private physics: CartPolePhysics | undefined
+  private guided = false
   private demonstrations: Demonstration[] = []
+  private recentDemonstrations: Demonstration[] = []
   private demonstrationIndex = 0
+  private demonstrationCount = 0
+  private aggregationCount = 0
+  private lastImitationFit: ImitationFitTrace | undefined
   private transitions: Transition[] = []
+  private pendingPpoBatch: PpoBatchTrace | undefined
+  private lastPpoBatch: PpoBatchTrace | undefined
   private returns: ReturnPoint[] = []
 
-  constructor(algorithm: AlgorithmId = 'ppo') {
+  constructor(algorithm: AlgorithmId = 'ppo', physics?: CartPolePhysics) {
+    this.physics = physics
     this.reset(algorithm)
   }
 
@@ -183,14 +161,80 @@ export class CartPoleSimulation {
     return this.returns
   }
 
+  get trace(): LearningTrace {
+    return {
+      ppoPhase: this.ppoPhase,
+      ppoBatchSize: PPO_BATCH_SIZE,
+      rollout: this.transitions,
+      pendingPpoBatch: this.pendingPpoBatch,
+      lastPpoBatch: this.lastPpoBatch,
+      demonstrations: this.recentDemonstrations,
+      lastImitationFit: this.lastImitationFit,
+      daggerBatchSize: DAGGER_BATCH_SIZE,
+      daggerPendingCount: this.aggregationCount % DAGGER_BATCH_SIZE,
+      bcFitReady: this.bcFitReady,
+    }
+  }
+
+  get forceScale() {
+    return this.physics?.controller?.forceScale ?? PHYSICS_FORCE
+  }
+
+  setPhysics(physics?: CartPolePhysics) {
+    if (this.physics === physics) return
+    this.physics = physics
+    this.reset()
+  }
+
+  setGuided(guided: boolean) {
+    this.guided = guided
+  }
+
+  estimatePpoAdvantages(): boolean {
+    if (this.algorithm !== 'ppo' || this.ppoPhase !== 'estimate') return false
+    this.pendingPpoBatch = estimatePpoBatch(this.transitions, this.actorWeights, this.criticWeights, this.iteration + 1)
+    return true
+  }
+
+  applyPpoUpdate(): boolean {
+    if (this.algorithm !== 'ppo' || !this.pendingPpoBatch) return false
+    const { actor, critic, batch } = optimizePpoBatch(
+      this.transitions, this.pendingPpoBatch, this.actorWeights, this.criticWeights,
+    )
+    this.actorWeights = actor
+    this.criticWeights = critic
+    this.clipFraction = batch.stats.clipFraction
+    this.policyRatio = batch.stats.meanRatio
+    this.loss = batch.stats.valueLoss
+    this.transitions = []
+    this.pendingPpoBatch = undefined
+    this.lastPpoBatch = batch
+    this.iteration = batch.iteration
+    return true
+  }
+
+  fitBehaviorCloning(): boolean {
+    if (!this.bcFitReady) return false
+    this.fitImitationPolicy(18)
+    this.learnerAction = Math.tanh(dot(observation(this.state), this.actorWeights))
+    return true
+  }
+
   reset(algorithm: AlgorithmId = this.algorithm) {
     this.algorithm = algorithm
     this.randomState = 21541
-    this.actorWeights = [...(algorithm === 'ppo' ? EXPERT_WEIGHTS : INITIAL_WEIGHTS)]
+    const initialWeights = this.physics?.controller?.initialWeights ?? INITIAL_WEIGHTS
+    this.actorWeights = [...(algorithm === 'ppo' ? this.expertWeights : initialWeights)]
     this.criticWeights = [0, 0, 0, 0, 1]
     this.demonstrations = []
+    this.recentDemonstrations = []
     this.demonstrationIndex = 0
+    this.demonstrationCount = 0
+    this.aggregationCount = 0
+    this.lastImitationFit = undefined
     this.transitions = []
+    this.pendingPpoBatch = undefined
+    this.lastPpoBatch = undefined
     this.returns = []
     this.episode = 1
     this.totalSteps = 0
@@ -202,8 +246,8 @@ export class CartPoleSimulation {
 
     if (algorithm !== 'ppo') {
       this.collectExpertDemonstrations()
-      this.fitImitationPolicy(18)
-      this.iteration = 1
+      if (algorithm === 'dagger') this.fitImitationPolicy(18)
+      if (algorithm === 'bc' && !this.guided) this.fitBehaviorCloning()
     }
 
     this.startEpisode()
@@ -217,7 +261,7 @@ export class CartPoleSimulation {
     }
 
     const magnitude = clamp(force, -1, 1)
-    this.state = {
+    this.state = this.physics?.impulse(magnitude) ?? {
       ...this.state,
       velocity: this.state.velocity + 0.78 * magnitude,
       angularVelocity: this.state.angularVelocity - 0.74 * magnitude,
@@ -225,6 +269,15 @@ export class CartPoleSimulation {
   }
 
   step() {
+    if (this.bcFitReady) {
+      if (this.guided) return
+      this.fitBehaviorCloning()
+    }
+    if (this.ppoPhase !== 'collect') {
+      if (this.guided) return
+      this.estimatePpoAdvantages()
+      this.applyPpoUpdate()
+    }
     if (this.done) {
       this.recoveryTicks -= 1
       if (this.recoveryTicks === 0) {
@@ -234,18 +287,19 @@ export class CartPoleSimulation {
       return
     }
 
-    const features = observation(this.state)
+    const current = this.state
+    const features = observation(current)
     const mean = dot(features, this.actorWeights)
     const isPpo = this.algorithm === 'ppo'
     const latentAction = isPpo ? mean + this.normalRandom() * EXPLORATION_STD : mean
     this.learnerAction = Math.tanh(latentAction)
-    this.expertAction = Math.tanh(dot(features, EXPERT_WEIGHTS))
+    this.expertAction = Math.tanh(dot(features, this.expertWeights))
     this.expertUsed = this.algorithm === 'dagger' && this.random() < this.expertMix
     this.action = this.expertUsed ? this.expertAction : this.learnerAction
 
     const time = this.totalSteps * STEP_SECONDS
     const wind = 0.42 * Math.sin(time * 2.6) + 0.19 * Math.sin(time * 6.3)
-    this.state = integrate(this.state, this.action * PHYSICS_FORCE + wind)
+    this.state = this.advancePhysics(current, this.action * this.forceScale + wind)
     this.episodeStep += 1
     this.totalSteps += 1
 
@@ -259,22 +313,44 @@ export class CartPoleSimulation {
 
     if (isPpo) {
       this.transitions.push({
+        ...current,
         features,
         latentAction,
         logProbability: logProbability(latentAction, mean),
+        episode: this.episode,
+        step: this.episodeStep,
+        totalStep: this.totalSteps,
+        action: this.action,
+        reward: this.reward,
+        nextPosition: this.state.position,
+        nextAngle: this.state.angle,
+        nextVelocity: this.state.velocity,
+        nextAngularVelocity: this.state.angularVelocity,
         value: dot(features, this.criticWeights),
         nextValue: dot(observation(this.state), this.criticWeights),
-        reward: this.reward * REWARD_SCALE,
         done: this.done,
         terminal: failed,
       })
-      if (this.transitions.length === PPO_BATCH_SIZE) this.fitPpoPolicy()
-    } else if (this.algorithm === 'dagger') {
-      this.addDemonstration({ features, action: this.expertAction })
-      if (this.totalSteps % DAGGER_BATCH_SIZE === 0) {
-        this.fitImitationPolicy(6)
-        this.iteration += 1
+      if (!this.guided && this.ppoPhase === 'estimate') {
+        this.estimatePpoAdvantages()
+        this.applyPpoUpdate()
       }
+    } else if (this.algorithm === 'dagger') {
+      this.aggregationCount += 1
+      this.addDemonstration({
+        ...current,
+        features,
+        id: this.demonstrationCount + this.aggregationCount,
+        origin: 'dagger-rollout',
+        episode: this.episode,
+        step: this.episodeStep,
+        totalStep: this.totalSteps,
+        expertUsed: this.expertUsed,
+        expertAction: this.expertAction,
+        learnerAction: this.learnerAction,
+        action: this.action,
+      })
+      if (this.aggregationCount % DAGGER_BATCH_SIZE === 0) this.fitImitationPolicy(6)
     }
 
     if (this.done) {
@@ -282,6 +358,23 @@ export class CartPoleSimulation {
       this.returns.push({ episode: this.episode, iteration: this.iteration, reward: this.episodeReturn })
       this.recoveryTicks = 30
     }
+  }
+
+  private get ppoPhase() {
+    if (this.pendingPpoBatch) return 'update'
+    return this.transitions.length === PPO_BATCH_SIZE ? 'estimate' : 'collect'
+  }
+
+  private get bcFitReady() {
+    return this.algorithm === 'bc' && this.lastImitationFit === undefined && this.demonstrations.length > 0
+  }
+
+  private get expertWeights() {
+    return this.physics?.controller?.expertWeights ?? EXPERT_WEIGHTS
+  }
+
+  private advancePhysics(state: CartPoleState, forceNewtons: number) {
+    return this.physics?.step(forceNewtons, STEP_SECONDS) ?? integrate(state, forceNewtons)
   }
 
   private get expertMix() {
@@ -299,7 +392,7 @@ export class CartPoleSimulation {
   }
 
   private startEpisode() {
-    this.state = this.episode === 1
+    const initial = this.episode === 1
       ? { position: 0, velocity: 0, angle: 0.11, angularVelocity: 0 }
       : {
           position: (this.random() - 0.5) * 0.26,
@@ -307,6 +400,7 @@ export class CartPoleSimulation {
           angle: (this.random() < 0.5 ? -1 : 1) * (0.07 + this.random() * 0.12),
           angularVelocity: (this.random() - 0.5) * 0.18,
         }
+    this.state = this.physics?.reset(initial) ?? initial
     this.action = 0
     this.reward = 0
     this.episodeReturn = 0
@@ -314,115 +408,95 @@ export class CartPoleSimulation {
     this.done = false
     this.expertUsed = false
     const features = observation(this.state)
-    this.expertAction = Math.tanh(dot(features, EXPERT_WEIGHTS))
+    this.expertAction = Math.tanh(dot(features, this.expertWeights))
     this.learnerAction = Math.tanh(dot(features, this.actorWeights))
   }
 
   private collectExpertDemonstrations() {
     for (let rollout = 0; rollout < 12; rollout += 1) {
-      let state = {
+      const initial = {
         position: (this.random() - 0.5) * 2.3,
         velocity: (this.random() - 0.5) * 1.8,
         angle: (this.random() - 0.5) * 0.58,
         angularVelocity: (this.random() - 0.5) * 3,
       }
+      let state = this.physics?.reset(initial) ?? initial
       for (let step = 0; step < 20; step += 1) {
         const features = observation(state)
-        const action = Math.tanh(dot(features, EXPERT_WEIGHTS))
-        this.demonstrations.push({ features, action })
-        state = integrate(state, action * PHYSICS_FORCE)
+        const expertAction = Math.tanh(dot(features, this.expertWeights))
+        this.demonstrationCount += 1
+        this.addDemonstration({
+          ...state,
+          features,
+          id: this.demonstrationCount,
+          origin: 'expert-rollout',
+          episode: rollout + 1,
+          step: step + 1,
+          totalStep: null,
+          expertUsed: true,
+          expertAction,
+          learnerAction: Math.tanh(dot(features, this.actorWeights)),
+          action: expertAction,
+        })
+        state = this.advancePhysics(state, expertAction * this.forceScale)
       }
     }
-    this.demonstrationIndex = this.demonstrations.length
   }
 
   private addDemonstration(demonstration: Demonstration) {
     this.demonstrations[this.demonstrationIndex] = demonstration
-    this.demonstrationIndex = (this.demonstrationIndex + 1) % MAX_DATASET_SIZE
+    this.demonstrationIndex += 1
+    // Keep the initial expert rollouts when the online buffer starts replacing older labels.
+    if (this.demonstrationIndex === MAX_DATASET_SIZE) this.demonstrationIndex = this.demonstrationCount
+    this.recentDemonstrations.push(demonstration)
+    if (this.recentDemonstrations.length > RECENT_DEMONSTRATIONS) this.recentDemonstrations.shift()
+  }
+
+  private imitationMse(weights: number[]) {
+    const squaredError = this.demonstrations.reduce((sum, sample) => {
+      const prediction = Math.tanh(dot(sample.features, weights))
+      return sum + (prediction - sample.expertAction) ** 2
+    }, 0)
+    return squaredError / this.demonstrations.length
   }
 
   private fitImitationPolicy(epochs: number) {
+    const previousWeights = this.actorWeights
+    const beforeMse = this.imitationMse(previousWeights)
+    const count = this.demonstrations.length
+
     for (let epoch = 0; epoch < epochs; epoch += 1) {
       const gradient = this.actorWeights.map(() => 0)
-      let squaredError = 0
 
-      for (const { features, action } of this.demonstrations) {
+      for (const { features, expertAction } of this.demonstrations) {
         const prediction = Math.tanh(dot(features, this.actorWeights))
-        const error = prediction - action
+        const error = prediction - expertAction
         const derivative = 2 * error * (1 - prediction ** 2)
-        squaredError += error ** 2
 
         for (let index = 0; index < gradient.length; index += 1) {
           gradient[index] += derivative * features[index]
         }
       }
 
-      const count = this.demonstrations.length
       this.actorWeights = this.actorWeights.map((weight, index) => weight - (0.45 * gradient[index]) / count)
-      this.loss = squaredError / count
-    }
-  }
-
-  private fitPpoPolicy() {
-    const count = this.transitions.length
-    const advantages = Array<number>(count)
-    const targets = Array<number>(count)
-    let advantage = 0
-
-    for (let index = count - 1; index >= 0; index -= 1) {
-      const transition = this.transitions[index]
-      // A time limit truncates the rollout. Only a physical failure makes the next value zero.
-      const nextValue = transition.terminal ? 0 : transition.nextValue
-      const delta = transition.reward + DISCOUNT * nextValue - transition.value
-      advantage = delta + (transition.done ? 0 : DISCOUNT * GAE_LAMBDA * advantage)
-      advantages[index] = advantage
-      targets[index] = advantage + transition.value
     }
 
-    const meanAdvantage = advantages.reduce((sum, value) => sum + value, 0) / count
-    const variance = advantages.reduce((sum, value) => sum + (value - meanAdvantage) ** 2, 0) / count
-    const deviation = Math.sqrt(variance + 1e-8)
-
-    for (let epoch = 0; epoch < 4; epoch += 1) {
-      const actorGradient = this.actorWeights.map(() => 0)
-      const criticGradient = this.criticWeights.map(() => 0)
-
-      for (let index = 0; index < count; index += 1) {
-        const transition = this.transitions[index]
-        const { features, latentAction } = transition
-        const mean = dot(features, this.actorWeights)
-        const ratio = probabilityRatio(transition, mean)
-        const normalizedAdvantage = (advantages[index] - meanAdvantage) / deviation
-        const clipped = normalizedAdvantage >= 0 ? ratio > 1 + PPO_CLIP : ratio < 1 - PPO_CLIP
-        const score = (latentAction - mean) / EXPLORATION_STD ** 2
-        const actorDerivative = clipped ? 0 : ratio * normalizedAdvantage * score
-        const valueError = targets[index] - dot(features, this.criticWeights)
-
-        for (let weight = 0; weight < actorGradient.length; weight += 1) {
-          actorGradient[weight] += actorDerivative * features[weight]
-          criticGradient[weight] += valueError * features[weight]
-        }
-      }
-
-      this.actorWeights = this.actorWeights.map((weight, index) => weight + (0.0012 * actorGradient[index]) / count)
-      this.criticWeights = this.criticWeights.map((weight, index) => weight + (0.1 * criticGradient[index]) / count)
-    }
-
-    let clippedCount = 0
-    let ratioTotal = 0
-    let squaredError = 0
-    this.transitions.forEach((transition, index) => {
-      const mean = dot(transition.features, this.actorWeights)
-      const ratio = probabilityRatio(transition, mean)
-      const valueError = targets[index] - dot(transition.features, this.criticWeights)
-      clippedCount += Math.abs(ratio - 1) > PPO_CLIP ? 1 : 0
-      ratioTotal += ratio
-      squaredError += valueError ** 2
-    })
-    this.clipFraction = clippedCount / count
-    this.policyRatio = ratioTotal / count
-    this.loss = squaredError / count
-    this.transitions = []
     this.iteration += 1
+    this.loss = this.imitationMse(this.actorWeights)
+    this.lastImitationFit = {
+      iteration: this.iteration,
+      datasetSize: count,
+      demonstrationCount: this.demonstrationCount,
+      aggregationCount: this.aggregationCount,
+      retainedAggregationCount: count - this.demonstrationCount,
+      beforeMse,
+      afterMse: this.loss,
+      epochs,
+      examples: this.recentDemonstrations.map(({ features, ...sample }) => ({
+        ...sample,
+        predictionBefore: Math.tanh(dot(features, previousWeights)),
+        predictionAfter: Math.tanh(dot(features, this.actorWeights)),
+      })),
+    }
   }
 }

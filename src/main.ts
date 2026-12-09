@@ -1,8 +1,10 @@
 import '@fontsource-variable/inter';
 import './style.css';
+import './lesson.css';
 import { algorithms, icon } from './content';
 import { CartPoleSimulation, STEP_SECONDS, type AlgorithmId } from './simulation';
 import { drawCartPole } from './renderer';
+import { createLesson, type LessonScene } from './lesson';
 import type { loadCartpole } from './newton';
 
 type NewtonRuntime = Awaited<ReturnType<typeof loadCartpole>>;
@@ -59,10 +61,10 @@ app.innerHTML = `
       <div class="workspace">
         <section class="panel simulation-panel" aria-labelledby="simulation-title">
           <header class="panel-header">
-            <div class="panel-heading"><span class="section-icon">${icon('cube', 20)}</span><div><h2 id="simulation-title">Cart-pole</h2><p>Balance an inverted pendulum</p></div></div>
+            <div class="panel-heading"><span class="section-icon">${icon('cube', 20)}</span><div><h2 id="simulation-title">Cart-pole</h2><p id="scene-description">Learning in Isaac Lab</p></div></div>
             <div class="segmented mode-switch" aria-label="Physics runtime">
-              <button type="button" data-mode="learning" aria-pressed="true" title="TypeScript cart-pole with live policy updates">Learning</button>
-              <button type="button" data-mode="newton" aria-pressed="false" title="Isaac Lab Newton WebAssembly with the pretrained policy">Newton WASM</button>
+              <button type="button" data-mode="learning" aria-pressed="true" title="Train a small policy on the Isaac Lab cart-pole">Learn</button>
+              <button type="button" data-mode="newton" aria-pressed="false" title="Run the exported Isaac Lab policy">Pretrained</button>
             </div>
           </header>
           <div class="viewport" id="viewport">
@@ -76,8 +78,15 @@ app.innerHTML = `
               <span class="viewport-tag" id="sim-time">t = 0.00 s</span>
               <span class="viewport-tag" id="angle-tag">θ = 0.0°</span>
             </div>
-            <div class="runtime-message" id="runtime-message" role="status" hidden></div>
+            <div class="runtime-message" id="runtime-message" hidden>
+              <p id="runtime-detail" role="status"></p>
+              <div class="runtime-actions" id="runtime-actions" hidden>
+                <button class="button" id="retry-runtime" type="button">Retry Newton</button>
+                <button class="button" id="fallback-runtime" type="button">Use browser physics</button>
+              </div>
+            </div>
           </div>
+          <div class="scene-readout"><strong id="scene-readout-label"></strong><span id="scene-position"></span><span id="scene-force"></span></div>
           <div class="controls" aria-label="Simulation controls">
             <div class="control-group">
               <button class="button primary-button" id="play" type="button" title="Play or pause (Space)"></button>
@@ -94,6 +103,7 @@ app.innerHTML = `
             </div>
           </div>
         </section>
+        <section class="panel lesson" id="lesson" aria-labelledby="lesson-title"></section>
 
         <section class="panel telemetry" aria-labelledby="telemetry-title">
           <header class="panel-header">
@@ -124,13 +134,6 @@ app.innerHTML = `
         </section>
       </div>
 
-      <section class="panel loop-panel" aria-labelledby="loop-title">
-        <header class="loop-header">
-          <span class="section-icon">${icon('sliders', 19)}</span>
-          <div><h2 id="loop-title"></h2><p id="loop-description"></p></div>
-        </header>
-        <ol class="loop-list" id="loop-list"></ol>
-      </section>
       <footer class="workbench-footer">
         <span>lab-learning</span>
         <span>Cart-pole learning sandbox · Isaac Lab Newton WASM</span>
@@ -140,8 +143,8 @@ app.innerHTML = `
 
   <dialog id="about" aria-labelledby="about-title">
     <div class="dialog-top"><h2 id="about-title">About lab-learning</h2><form method="dialog"><button class="button square-button" aria-label="Close about">${icon('close', 19)}</button></form></div>
-    <p>The learning sandbox updates small policies in the browser on a TypeScript cart-pole model. PPO learns from rewards, DAgger queries an expert on visited states, and Behavior Cloning fits a fixed set of demonstrations.</p>
-    <p>The Newton WASM view runs the original Isaac Lab Web Demos cart-pole physics and its exported pretrained controller. You can pause, step, and perturb the same task in either runtime.</p>
+    <p>Learn mode trains small policies on Isaac Lab’s cart-pole physics in Newton WASM. The walkthroughs use short batches, simplified rewards, and small policies so you can inspect the actual training data.</p>
+    <p>Pretrained runs the controller exported by Isaac Lab Web Demos. You can pause, step, and perturb the cart in both modes.</p>
     <p><kbd>Space</kbd> Play or pause &nbsp; <kbd>R</kbd> Reset</p>
     <a class="button" href="${upstream}" target="_blank" rel="noopener noreferrer">Open the upstream demo ${icon('arrowUpRight', 15)}</a>
   </dialog>
@@ -159,11 +162,18 @@ function algorithmFromHash(): AlgorithmId {
 let algorithm = algorithmFromHash();
 let mode: Mode = 'learning';
 let chartMode: ChartMode = 'angle';
-let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+let playing = false;
 let playbackSpeed = 1;
 let newton: NewtonRuntime | undefined;
 let newtonLoading: Promise<NewtonRuntime> | undefined;
 let runtimeError = '';
+let trainingNative: NewtonRuntime | undefined;
+let trainingPending = false;
+let trainingError = '';
+let trainingFallback = false;
+let guideCollection: 'ppo' | 'dagger' | undefined;
+let guideStartIteration = 0;
+let inspection: LessonScene | undefined;
 let newtonTicks = 0;
 let newtonForce = 0;
 let pushTicks = 0;
@@ -178,6 +188,7 @@ let dirty = true;
 const scene = el<HTMLCanvasElement>('scene');
 const plot = el<HTMLCanvasElement>('plot');
 const simulator = new CartPoleSimulation(algorithm);
+simulator.setGuided(true);
 const playButton = el<HTMLButtonElement>('play');
 const stepButton = el<HTMLButtonElement>('step');
 const resetButton = el<HTMLButtonElement>('reset');
@@ -185,6 +196,8 @@ const pushButton = el<HTMLButtonElement>('push');
 const speedInput = el<HTMLSelectElement>('speed');
 const runtimeMessage = el('runtime-message');
 const about = el<HTMLDialogElement>('about');
+const lesson = createLesson(el('lesson'), { forward: advanceLesson, inspect: inspectScene, step: stepSimulation });
+const lessonPreview = el<HTMLCanvasElement>('lesson-preview');
 
 function text(id: string, value: string) {
   const node = el(id);
@@ -204,7 +217,23 @@ function currentView() {
   }
   if (mode === 'newton') return { position: 0, angle: 0, force: 0, velocity: 0 };
   const state = simulator.snapshot;
-  return { position: state.position, angle: state.angle, force: state.action * 10, velocity: state.velocity };
+  return { position: state.position, angle: state.angle, force: state.action * simulator.forceScale, velocity: state.velocity };
+}
+
+function runtimeReady() {
+  return mode === 'learning' ? Boolean(trainingNative || trainingFallback) : Boolean(newton);
+}
+
+function updateLesson() {
+  lesson.render({
+    algorithm,
+    snapshot: simulator.snapshot,
+    trace: simulator.trace,
+    forceScale: simulator.forceScale,
+    available: runtimeReady(),
+    collecting: guideCollection !== undefined && playing,
+    playing,
+  });
 }
 
 function updateSelection() {
@@ -218,35 +247,43 @@ function updateSelection() {
   setButtons('[data-mode]', 'mode', mode);
   setButtons('[data-chart]', 'chart', chartMode);
   el('chart-switch').hidden = mode === 'newton';
-  text('loop-title', mode === 'learning' ? 'How the policy learns' : 'Inside the Newton rollout');
-  text('loop-description', mode === 'learning' ? 'Follow the training loop as the simulation runs.' : 'The pretrained Isaac Lab controller drives this WebAssembly scene.');
-  const loop = mode === 'learning' ? data.loop : [
-    ['Read observations', 'Measure cart displacement, pole angle, and both joint velocities.'],
-    ['Evaluate the policy', 'The exported Isaac Lab network predicts a normalized cart action.'],
-    ['Step Newton physics', 'Apply the cart effort across two native WASM physics steps.'],
-  ];
-  el('loop-list').innerHTML = loop.map(([title, detail]) =>
-    `<li><strong>${title}</strong><p>${detail}</p></li>`).join('');
+  el('lesson').hidden = mode === 'newton';
+  el('viewport').closest('.workspace')?.classList.toggle('pretrained-workspace', mode === 'newton');
+  text('scene-description', mode === 'newton' ? 'Exported Isaac Lab policy'
+    : trainingFallback ? 'Learning with browser physics' : 'Learning in Isaac Lab');
+  if (mode === 'learning') updateLesson();
   dirty = true;
 }
 
 function updateControls() {
-  const waiting = mode === 'newton' && !newton;
-  playButton.disabled = stepButton.disabled = resetButton.disabled = pushButton.disabled = speedInput.disabled = waiting;
-  const label = playing ? 'Pause' : 'Run';
+  const waiting = !runtimeReady();
+  const error = mode === 'learning' ? trainingError : runtimeError;
+  const trace = simulator.trace;
+  const gated = mode === 'learning' && (trace.ppoPhase !== 'collect' || trace.bcFitReady);
+  playButton.disabled = resetButton.disabled = pushButton.disabled = speedInput.disabled = waiting;
+  stepButton.disabled = waiting || gated;
+  stepButton.title = gated ? 'Continue the walkthrough to finish this batch' : 'Step one control tick';
+  const label = playing ? 'Pause' : 'Free run';
   if (playButton.dataset.label !== label) {
     playButton.dataset.label = label;
     playButton.innerHTML = `${icon(playing ? 'pause' : 'play', 17)}<span>${label}</span>`;
   }
   el('status-dot').classList.toggle('running', playing && !waiting);
-  text('status-label', waiting ? (runtimeError ? 'Unavailable' : 'Loading') : (playing ? 'Running' : 'Paused'));
-  text('runtime-label', mode === 'learning' ? 'LEARNING SANDBOX' : 'ISAAC LAB · NEWTON WASM');
+  text('status-label', waiting ? (error ? 'Unavailable' : 'Loading') : inspection ? 'Inspecting sample' : (playing ? 'Running' : 'Paused'));
+  text('runtime-label', trainingFallback && mode === 'learning' ? 'BROWSER PHYSICS' : 'ISAAC LAB · NEWTON WASM');
   runtimeMessage.hidden = !waiting;
-  runtimeMessage.textContent = runtimeError || 'Loading Newton physics…';
+  text('runtime-detail', error || 'Loading Isaac Lab cart-pole physics…');
+  el('runtime-actions').hidden = !error;
+  el('fallback-runtime').hidden = mode !== 'learning';
 }
 
 function resetActive() {
-  if (mode === 'learning') simulator.reset(algorithm);
+  if (mode === 'learning') {
+    playing = false;
+    guideCollection = undefined;
+    lesson.reset();
+    simulator.reset(algorithm);
+  }
   else {
     newton?.reset();
     newtonTicks = 0;
@@ -257,16 +294,47 @@ function resetActive() {
   frameAccumulator = 0;
   angleSamples = [degrees(currentView().angle)];
   dirty = true;
+  updateControls();
+  refresh();
+}
+
+async function loadLearningPhysics() {
+  if (trainingPending || trainingNative || trainingFallback) return;
+  trainingPending = true;
+  trainingError = '';
+  updateControls();
+  let native: NewtonRuntime | undefined;
+  try {
+    const module = await import('./newton');
+    native = await module.loadCartpole();
+    simulator.setPhysics(native.training);
+    trainingNative = native;
+    if (mode === 'learning') angleSamples = [degrees(currentView().angle)];
+  } catch (error) {
+    console.error('Unable to initialize training physics', error);
+    native?.dispose();
+    simulator.setPhysics();
+    trainingError = 'Newton could not load. Retry or continue with browser physics.';
+  } finally {
+    trainingPending = false;
+    updateControls();
+    refresh();
+    dirty = true;
+  }
 }
 
 async function selectMode(next: Mode) {
   if (mode === next && !runtimeError) return;
+  playing = false;
+  guideCollection = undefined;
+  lesson.clearInspection();
   mode = next;
   runtimeError = '';
   frameAccumulator = 0;
   angleSamples = [degrees(currentView().angle)];
   updateSelection();
   updateControls();
+  refresh();
   if (mode === 'newton' && !newton) {
     try {
       newtonLoading ??= import('./newton').then(module => module.loadCartpole());
@@ -278,12 +346,81 @@ async function selectMode(next: Mode) {
       if (mode === 'newton') runtimeError = 'Newton could not load. Select its tab to retry.';
     }
     updateControls();
+    refresh();
     dirty = true;
   }
 }
 
 function degrees(angle: number) {
   return angle * 180 / Math.PI;
+}
+
+function inspectScene(sample?: LessonScene) {
+  inspection = sample;
+  if (sample) {
+    playing = false;
+    guideCollection = undefined;
+    frameAccumulator = 0;
+  }
+  dirty = true;
+  updateControls();
+  updateTelemetry();
+}
+
+function advanceLesson(stage: 0 | 1 | 2) {
+  if (!runtimeReady()) return;
+  const { trace, snapshot } = simulator;
+  const wasPlaying = playing;
+  playing = false;
+  guideCollection = undefined;
+  if (algorithm === 'ppo') {
+    if (trace.ppoPhase === 'estimate') {
+      simulator.estimatePpoAdvantages();
+      lesson.chooseStage(1, false);
+    } else if (trace.ppoPhase === 'update') {
+      simulator.applyPpoUpdate();
+      lesson.chooseStage(2, false);
+    } else {
+      lesson.clearInspection();
+      lesson.chooseStage(0);
+      guideCollection = 'ppo';
+      playing = true;
+    }
+  } else if (algorithm === 'dagger') {
+    if (stage === 1 && snapshot.iteration > 1) lesson.chooseStage(2);
+    else {
+      lesson.clearInspection();
+      lesson.chooseStage(0);
+      guideStartIteration = snapshot.iteration;
+      guideCollection = 'dagger';
+      playing = true;
+    }
+  } else if (trace.bcFitReady) {
+    simulator.fitBehaviorCloning();
+    lesson.chooseStage(1);
+  } else if (stage === 0) {
+    lesson.chooseStage(1);
+  } else {
+    lesson.clearInspection();
+    lesson.chooseStage(2);
+    playing = !wasPlaying;
+  }
+  frameAccumulator = 0;
+  updateControls();
+  refresh();
+}
+
+function showTrainingError(error: unknown) {
+  console.error('Unable to step training physics', error);
+  playing = false;
+  guideCollection = undefined;
+  trainingNative?.dispose();
+  trainingNative = undefined;
+  simulator.setPhysics();
+  trainingFallback = false;
+  trainingError = 'Newton stopped. Retry or continue with browser physics.';
+  updateControls();
+  refresh();
 }
 
 function advance() {
@@ -309,7 +446,31 @@ function advance() {
       updateControls();
     }
   } else {
-    simulator.step();
+    try {
+      if (playing && simulator.trace.bcFitReady) {
+        simulator.fitBehaviorCloning();
+        updateControls();
+      }
+      if (playing && !guideCollection && algorithm === 'ppo') {
+        if (simulator.trace.ppoPhase === 'estimate') simulator.estimatePpoAdvantages();
+        if (simulator.trace.ppoPhase === 'update') {
+          simulator.applyPpoUpdate();
+          updateControls();
+        }
+      }
+      simulator.step();
+      const rolloutReady = algorithm === 'ppo' && simulator.trace.ppoPhase !== 'collect';
+      const roundReady = guideCollection === 'dagger' && simulator.snapshot.iteration > guideStartIteration;
+      if ((guideCollection === 'ppo' && rolloutReady) || roundReady) {
+        guideCollection = undefined;
+        playing = false;
+        if (roundReady) lesson.chooseStage(1, false);
+        refresh();
+      }
+      if (rolloutReady || roundReady) updateControls();
+    } catch (error) {
+      showTrainingError(error);
+    }
   }
   const totalTicks = mode === 'newton' ? newtonTicks : simulator.snapshot.totalSteps;
   if (totalTicks % 4 === 0) {
@@ -327,8 +488,12 @@ function updateTelemetry() {
   const angle = degrees(view.angle);
   const lastReturn = simulator.history.at(-1)?.reward;
 
-  text('sim-time', `t = ${clock.toFixed(2)} s`);
-  text('angle-tag', `θ = ${angle.toFixed(1)}°`);
+  const shown = inspection ?? view;
+  text('sim-time', inspection ? `Sample ${inspection.tick}` : `t = ${clock.toFixed(2)} s`);
+  text('angle-tag', `θ = ${degrees(shown.angle).toFixed(1)}°`);
+  text('scene-readout-label', inspection?.resulting ? 'Recorded next state' : inspection ? 'Recorded observation' : 'Live observation');
+  text('scene-position', `Cart ${shown.position.toFixed(2)} m`);
+  text('scene-force', `Action ${shown.force.toFixed(1)} N`);
   text('telemetry-subtitle', isLearning ? 'Learning signals' : 'Live physics state');
   text('metric-a-label', isLearning ? 'Episode return' : 'Pole angle');
   text('metric-a', isLearning ? state.episodeReturn.toFixed(1) : angle.toFixed(1));
@@ -351,6 +516,11 @@ function updateTelemetry() {
   const values = isReturn ? simulator.history.slice(-50).map(point => point.reward) : angleSamples;
   el('chart-empty').hidden = !isReturn || values.length > 0;
   drawPlot(values, isReturn);
+}
+
+function refresh() {
+  updateTelemetry();
+  if (mode === 'learning') updateLesson();
 }
 
 function drawPlot(values: readonly number[], isReturn: boolean) {
@@ -428,9 +598,12 @@ function drawPlot(values: readonly number[], isReturn: boolean) {
 
 function togglePlay() {
   if (playButton.disabled) return;
+  lesson.clearInspection();
+  guideCollection = undefined;
   playing = !playing;
   frameAccumulator = 0;
   updateControls();
+  refresh();
 }
 
 for (const button of document.querySelectorAll<HTMLButtonElement>('[data-algorithm]')) {
@@ -459,14 +632,20 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('[data-chart]'
   });
 }
 playButton.addEventListener('click', togglePlay);
-stepButton.addEventListener('click', () => {
+function stepSimulation() {
+  if (stepButton.disabled) return;
+  lesson.clearInspection();
+  guideCollection = undefined;
   playing = false;
   frameAccumulator = 0;
   advance();
   updateControls();
-});
+  refresh();
+}
+stepButton.addEventListener('click', stepSimulation);
 resetButton.addEventListener('click', resetActive);
 pushButton.addEventListener('click', () => {
+  lesson.clearInspection();
   if (mode === 'newton') {
     pushTicks = 9;
     newtonPush = pushDirection * Math.min(120, newton?.perturbationLimit ?? 120);
@@ -474,6 +653,19 @@ pushButton.addEventListener('click', () => {
     simulator.impulse(pushDirection);
   }
   pushDirection *= -1;
+  dirty = true;
+  refresh();
+});
+el('retry-runtime').addEventListener('click', () => {
+  if (mode === 'learning') void loadLearningPhysics();
+  else void selectMode('newton');
+});
+el('fallback-runtime').addEventListener('click', () => {
+  trainingFallback = true;
+  trainingError = '';
+  simulator.setPhysics();
+  resetActive();
+  updateSelection();
 });
 speedInput.addEventListener('change', () => { playbackSpeed = Number(speedInput.value); });
 el('open-about').addEventListener('click', () => about.showModal());
@@ -489,19 +681,20 @@ window.addEventListener('keydown', event => {
 function animate(now: number) {
   const seconds = lastFrame ? Math.min(0.05, (now - lastFrame) / 1000) : 0;
   lastFrame = now;
-  if (playing && (mode === 'learning' || newton)) {
+  if (playing && runtimeReady()) {
     frameAccumulator += seconds * playbackSpeed;
-    while (frameAccumulator >= STEP_SECONDS) {
-      advance();
+    while (playing && frameAccumulator >= STEP_SECONDS) {
       frameAccumulator -= STEP_SECONDS;
+      advance();
     }
   }
   if (dirty) {
-    drawCartPole(scene, currentView());
+    drawCartPole(scene, inspection ?? currentView());
+    if (inspection && lessonPreview.clientWidth > 0) drawCartPole(lessonPreview, inspection);
     dirty = false;
   }
   if (now - lastTelemetry > 90) {
-    updateTelemetry();
+    if (playing) refresh();
     lastTelemetry = now;
   }
   requestAnimationFrame(animate);
@@ -513,8 +706,10 @@ const resize = new ResizeObserver(() => {
 });
 resize.observe(el('viewport'));
 resize.observe(plot);
+resize.observe(lessonPreview);
 resetActive();
 updateSelection();
 updateControls();
-updateTelemetry();
+refresh();
+void loadLearningPhysics();
 requestAnimationFrame(animate);
